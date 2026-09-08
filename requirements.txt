@@ -1,0 +1,7 @@
+streamlit>=1.38,<2
+feedparser>=6.0.11
+requests>=2.32
+python-dotenv>=1.0.1
+openai>=1.100
+Pillow>=10.4
+schedule>=1.2.2
