@@ -1,162 +1,199 @@
 from __future__ import annotations
-from pathlib import Path
+from datetime import datetime, timezone
 from io import BytesIO
+from pathlib import Path
+import hmac
 import json
 import zipfile
+
 import streamlit as st
 
-from pipeline import run_pipeline
+import hosting
+import instagram
+from config import OPENAI_API_KEY, TOP_N, IMAGE_MODE, BRAND_NAME, APP_PASSWORD
+from pipeline import run_pipeline, publish
 
-st.set_page_config(
-    page_title="오늘의핫",
-    page_icon="🔥",
-    layout="centered",
-    initial_sidebar_state="collapsed",
-)
+st.set_page_config(page_title=BRAND_NAME, page_icon="🌍", layout="centered", initial_sidebar_state="collapsed")
 
 st.markdown("""
 <style>
-.block-container{max-width:760px;padding:18px 12px 80px 12px}
+.block-container{max-width:720px;padding:18px 12px 80px 12px}
 header[data-testid="stHeader"]{background:transparent}
 [data-testid="stToolbar"]{visibility:hidden}
-h1{font-size:1.85rem!important;margin-bottom:.15rem!important}
-div.stButton>button,div.stDownloadButton>button{
-    width:100%;min-height:56px;border-radius:18px;font-weight:800;font-size:1.02rem
-}
-[data-testid="stImage"] img{border-radius:18px}
-.hot-card{padding:15px;border:1px solid rgba(128,128,128,.22);border-radius:20px;margin:14px 0 12px}
-.rank{font-size:.82rem;color:#888;font-weight:800}
-.topic{font-size:1.17rem;font-weight:850;line-height:1.35;margin:.3rem 0}
-.score{font-size:.9rem;font-weight:750}
-.small-note{color:#777;font-size:.88rem}
-@media(max-width:600px){
- .block-container{padding-left:9px;padding-right:9px}
- h1{font-size:1.68rem!important}
-}
+h1{font-size:1.8rem!important;margin-bottom:.1rem!important}
+div.stButton>button,div.stDownloadButton>button,a[data-testid="stBaseLinkButton-secondary"],
+a[data-testid="stBaseLinkButton-primary"]{min-height:56px;border-radius:16px;font-weight:800;font-size:1.02rem}
+[data-testid="stImage"] img{border-radius:14px}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0 14px}
+.chip{font-size:.8rem;font-weight:700;padding:5px 10px;border-radius:999px;border:1px solid rgba(128,128,128,.3)}
+.ok{background:rgba(46,204,113,.14)} .no{background:rgba(255,84,84,.12)} .mid{background:rgba(255,200,61,.16)}
+.story{padding:12px 14px;border:1px solid rgba(128,128,128,.22);border-radius:16px;margin:8px 0}
+.story b{font-size:1.02rem}
+.small{color:#888;font-size:.85rem}
 </style>
 """, unsafe_allow_html=True)
 
-def make_zip(manifest):
-    bio = BytesIO()
-    with zipfile.ZipFile(bio, "w", zipfile.ZIP_DEFLATED) as z:
-        for item in manifest.get("results", []):
-            safe = "".join(c for c in item["cluster"]["title"][:30] if c not in '\\/:*?"<>|')
-            folder = f'TOP{item["rank"]}_{safe}'
-            for idx, p in enumerate(item["images"], 1):
-                fp = Path(p)
-                if fp.exists():
-                    z.writestr(f"{folder}/{idx:02d}.png", fp.read_bytes())
-            meta = {
-                "title": item["cluster"]["title"],
-                "score": item["cluster"]["score"],
-                "caption": item["copy"]["caption"],
-                "hashtags": item["copy"]["hashtags"],
-                "sources": [
-                    {"source": a["source"], "title": a["title"], "link": a["link"]}
-                    for a in item["cluster"]["articles"][:10]
-                ]
-            }
-            z.writestr(
-                f"{folder}/caption_and_sources.json",
-                json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8")
-            )
-    return bio.getvalue()
-
-st.title("🔥 오늘의핫")
-st.caption("실시간 이슈 → TOP 3 → 인스타 카드뉴스 7장 자동 제작")
-
-if st.button("✨ 오늘 카드뉴스 만들기", type="primary", use_container_width=True):
-    bar = st.progress(5, text="실시간 트렌드를 모으는 중...")
-    try:
-        bar.progress(30, text="국내·해외 뉴스를 비교하는 중...")
-        manifest = run_pipeline("live", top_n=3)
-        bar.progress(90, text="카드뉴스 이미지를 만드는 중...")
-        st.session_state["manifest"] = manifest
-        bar.progress(100, text="완성!")
-        st.success("TOP 3 카드뉴스를 만들었습니다.")
-    except Exception as e:
-        bar.empty()
-        st.error(f"생성하지 못했습니다: {e}")
-
-manifest = st.session_state.get("manifest")
-
-if not manifest:
-    st.info("위 버튼 하나만 누르면 됩니다. OpenAI API 키가 없어도 기본 원고로 작동합니다.")
-    st.markdown(
-        '<p class="small-note">웹앱을 한 번 배포한 뒤에는 갤럭시에서 주소만 열면 됩니다.</p>',
-        unsafe_allow_html=True
-    )
+# ── 앱 잠금 ── 주소만 알면 누구나 내 계정에 올릴 수 있으므로 비밀번호로 막는다
+if APP_PASSWORD and not st.session_state.get("unlocked"):
+    st.title(f"🌍 {BRAND_NAME} GLOBAL")
+    pw = st.text_input("비밀번호", type="password")
+    if pw:
+        if hmac.compare_digest(pw.encode(), APP_PASSWORD.encode()):
+            st.session_state["unlocked"] = True
+            st.rerun()
+        st.error("비밀번호가 맞지 않아요.")
     st.stop()
 
-if manifest.get("mode") == "sample-fallback":
-    st.warning("실시간 수집이 충분하지 않아 샘플 데이터로 자동 우회했습니다.")
-elif manifest.get("warnings"):
-    with st.expander("일부 수집 기록"):
-        for w in manifest["warnings"]:
-            st.write("•", w)
+ig_ready = instagram.configured() and bool(hosting.provider())
+ai_ready = bool(OPENAI_API_KEY)
 
-st.download_button(
-    "📦 TOP 3 카드뉴스 전체 저장",
-    data=make_zip(manifest),
-    file_name="오늘의핫_TOP3.zip",
-    mime="application/zip",
-    use_container_width=True
+
+def chip(label: str, state: str) -> str:
+    return f'<span class="chip {state}">{label}</span>'
+
+
+st.title(f"🌍 {BRAND_NAME} GLOBAL")
+st.caption("버튼 한 번 → 세계 핫뉴스 수집 → 사진 카드뉴스 제작 → 인스타 자동 업로드")
+st.markdown(
+    '<div class="chips">'
+    + chip("AI 번역·요약 ✓" if ai_ready else "AI 키 없음 (한국어 기사만)", "ok" if ai_ready else "mid")
+    + chip("인스타 연결 ✓" if instagram.configured() else "인스타 미연결", "ok" if instagram.configured() else "no")
+    + chip("이미지 호스팅 ✓" if hosting.provider() else "이미지 호스팅 없음", "ok" if hosting.provider() else "no")
+    + chip({"news": "사진: 기사 사진", "free": "사진: 자유이용만", "none": "사진 없음"}.get(IMAGE_MODE, IMAGE_MODE), "mid")
+    + "</div>",
+    unsafe_allow_html=True,
 )
 
-st.divider()
+with st.expander("⚙️ 설정"):
+    top_n = st.slider("뉴스 개수 (표지·마무리 포함 최대 10장)", 3, 8, min(8, max(3, TOP_N)))
+    preview_first = st.toggle("올리기 전에 미리보기로 확인하기", value=not ig_ready,
+                              disabled=not ig_ready,
+                              help="끄면 버튼 한 번에 바로 인스타에 게시됩니다.")
+    if instagram.configured() and st.button("인스타 연결 확인", width="stretch"):
+        try:
+            info = instagram.account_info()
+            st.success(f"@{info.get('username', '?')} 계정에 연결됐어요.")
+            quota = instagram.publishing_quota()
+            if quota:
+                st.caption(f"최근 24시간 API 게시 수: {quota.get('quota_usage', '?')}")
+        except Exception as e:
+            st.error(str(e))
+    if ig_ready and not APP_PASSWORD:
+        st.warning("APP_PASSWORD가 없어요. 앱 주소를 아는 사람 누구나 내 인스타에 올릴 수 있으니 Secrets에 비밀번호를 설정하세요.")
+    if not ig_ready:
+        st.info("인스타에 자동으로 올리려면 Secrets에 IG_ACCESS_TOKEN · IMGBB_API_KEY를 넣어주세요. "
+                "방법은 README의 '인스타 연결하기'를 보세요.")
 
-for item in manifest["results"]:
-    cl = item["cluster"]
-    risk = " · ⚠️ 검수필수" if cl["risk_level"] == "검수필수" else ""
-    html = (
-        '<div class="hot-card">'
-        f'<div class="rank">TOP {item["rank"]}</div>'
-        f'<div class="topic">{cl["title"]}</div>'
-        f'<div class="score">HOT {cl["score"]:.1f} · {cl["category"]}{risk}</div>'
-        '</div>'
-    )
-    st.markdown(html, unsafe_allow_html=True)
+auto_publish = ig_ready and not preview_first
 
-    cover = Path(item["images"][0])
-    if cover.exists():
-        st.image(str(cover), use_container_width=True)
+# 방금 올렸는데 또 누르는 실수 방지
+last = st.session_state.get("last_published_at")
+recent = last and (datetime.now(timezone.utc) - last).total_seconds() < 600
+confirm_again = True
+if recent and auto_publish:
+    st.warning("10분 안에 이미 한 번 올렸어요.")
+    confirm_again = st.checkbox("그래도 새로 만들어서 또 올리기")
 
-    c1, c2 = st.columns(2)
-    with c1:
-        if cover.exists():
-            st.download_button(
-                "1장 저장",
-                data=cover.read_bytes(),
-                file_name=f'TOP{item["rank"]}_01.png',
-                mime="image/png",
-                key=f'cover_{item["rank"]}',
-                use_container_width=True,
-            )
-    with c2:
-        with st.popover("전체 7장 보기", use_container_width=True):
-            for idx, p in enumerate(item["images"], 1):
-                fp = Path(p)
-                if fp.exists():
-                    st.image(str(fp), caption=f"{idx}/7", use_container_width=True)
-                    st.download_button(
-                        f"{idx}장 PNG 저장",
-                        data=fp.read_bytes(),
-                        file_name=f'TOP{item["rank"]}_{idx:02d}.png',
-                        mime="image/png",
-                        key=f'img_{item["rank"]}_{idx}',
-                        use_container_width=True,
-                    )
+label = "🚀 세계 핫뉴스 만들고 인스타에 올리기" if auto_publish else "✨ 세계 핫뉴스 카드 만들기 (미리보기)"
+if st.button(label, type="primary", width="stretch", disabled=not confirm_again):
+    bar = st.progress(2, text="시작합니다...")
+    try:
+        manifest = run_pipeline(publish_now=auto_publish, top_n=top_n,
+                                progress=lambda p, m: bar.progress(min(100, p), text=m))
+        st.session_state["manifest"] = manifest
+        if manifest["status"] == "published":
+            st.session_state["last_published_at"] = datetime.now(timezone.utc)
+            st.balloons()
+    except Exception as e:
+        bar.empty()
+        st.error(f"만들지 못했습니다: {e}")
 
-    with st.expander("캡션 · 출처 확인"):
-        st.code(
-            item["copy"]["caption"] + "\n\n" + " ".join(item["copy"]["hashtags"]),
-            language=None
+manifest = st.session_state.get("manifest")
+if not manifest:
+    st.markdown('<p class="small">BBC·NYT·알자지라·France24·DW·연합뉴스 등에서 지금 가장 많이 보도되는 '
+                '세계 뉴스를 골라 사진과 함께 카드로 정리합니다.</p>', unsafe_allow_html=True)
+    st.stop()
+
+# ───────────────────────────── 결과 ─────────────────────────────
+status = manifest["status"]
+if status == "published":
+    link = (manifest.get("instagram") or {}).get("permalink")
+    st.success("인스타그램에 게시했어요! 🎉")
+    if link:
+        st.link_button("📱 게시물 보러 가기", link, width="stretch")
+elif status == "publish_failed":
+    st.error(f"카드는 만들었지만 업로드에 실패했어요.\n\n{manifest.get('error', '')}")
+    if st.button("🔁 다시 올리기", width="stretch"):
+        with st.spinner("다시 올리는 중..."):
+            try:
+                st.session_state["manifest"] = publish(manifest)
+                st.session_state["last_published_at"] = datetime.now(timezone.utc)
+                st.rerun()
+            except Exception as e:
+                st.error(str(e))
+elif status == "draft":
+    if ig_ready:
+        if st.button("📤 이대로 인스타에 올리기", type="primary", width="stretch"):
+            bar = st.progress(75, text="올리는 중...")
+            try:
+                st.session_state["manifest"] = publish(manifest, progress=lambda p, m: bar.progress(p, text=m))
+                st.session_state["last_published_at"] = datetime.now(timezone.utc)
+                st.rerun()
+            except Exception as e:
+                bar.empty()
+                st.error(str(e))
+    else:
+        st.info("미리보기 모드예요. 아래 이미지를 저장해 직접 올리거나, 인스타를 연결하면 자동 업로드됩니다.")
+
+for w in manifest.get("warnings", []):
+    st.caption("ℹ️ " + w)
+if manifest.get("source_errors"):
+    with st.expander("일부 뉴스 소스 접속 실패 (나머지 소스로 정상 제작됨)"):
+        for w in manifest["source_errors"]:
+            st.write("•", w)
+
+
+def make_zip(m: dict) -> bytes:
+    bio = BytesIO()
+    with zipfile.ZipFile(bio, "w", zipfile.ZIP_DEFLATED) as z:
+        for p in m["images"]:
+            fp = Path(p)
+            if fp.exists():
+                z.writestr(f"cards/{fp.name}", fp.read_bytes())
+        z.writestr("caption.txt", m["caption"])
+        sources = [
+            {"headline": s["headline"], "links": s.get("links", []), "photo": s.get("photo")}
+            for s in m["digest"]["stories"]
+        ]
+        z.writestr("sources.json", json.dumps(sources, ensure_ascii=False, indent=2))
+    return bio.getvalue()
+
+
+images = [p for p in manifest["images"] if Path(p).exists()]
+if images:
+    st.image(images[0], width="stretch")
+    cols = st.columns(2)
+    for i, p in enumerate(images[1:]):
+        cols[i % 2].image(p, caption=f"{i + 2}/{len(images)}", width="stretch")
+    st.download_button("📦 카드 전체 + 캡션 저장 (ZIP)", data=make_zip(manifest),
+                       file_name=f"{BRAND_NAME}_{Path(manifest['run_dir']).name}.zip",
+                       mime="application/zip", width="stretch")
+else:
+    st.warning("이 서버가 재시작되어 이전 카드 이미지가 사라졌어요. 다시 만들어 주세요.")
+
+st.markdown("**캡션**")
+st.code(manifest["caption"], language=None, wrap_lines=True)
+
+with st.expander("📰 뉴스별 출처 · 사진 확인"):
+    for i, s in enumerate(manifest["digest"]["stories"], 1):
+        photo = s.get("photo") or {}
+        flag = " · ⚠️ 민감 주제" if s.get("sensitive") else ""
+        st.markdown(
+            f'<div class="story"><b>{i:02d}. {s["headline"]}</b><br>'
+            f'<span class="small">{s.get("category", "")}{flag} · 사진: {photo.get("credit", "없음")}</span></div>',
+            unsafe_allow_html=True,
         )
-        if cl["risk_level"] == "검수필수":
-            st.warning("민감 주제입니다. 게시 전 원문 2개 이상 확인을 권장합니다.")
-        st.write("**출처**")
-        for a in cl["articles"][:8]:
-            st.markdown(f'- [{a["source"]} · {a["title"]}]({a["link"]})')
-    st.divider()
+        for link in s.get("links", [])[:4]:
+            st.markdown(f"- {link}")
 
-st.caption("TrendCard Mobile V3 · 생성한 이미지는 바로 저장해 두는 것을 권장합니다.")
+st.caption(f"{BRAND_NAME} GLOBAL · 생성 {manifest['created_at'][:16].replace('T', ' ')} UTC")
